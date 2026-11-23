@@ -16,6 +16,11 @@ public sealed class NewNoireVatRender : MonoBehaviour
     //投不投阴影,先关掉,VAT还没有阴影pass
     public bool castShadows = false;
 
+    //上一帧的渲染统计,给HUD读
+    public int lastInstances { get; private set; }
+    public int lastDraws { get; private set; }
+    public long lastVerts { get; private set; }
+
     private Material[] materials;
     private ComputeBuffer animBuffer;
     private Vector4[] anim;
@@ -108,6 +113,10 @@ public sealed class NewNoireVatRender : MonoBehaviour
 
         //每个子网格,分批画
         int subMeshCount = Mathf.Min(materials.Length, bake.mesh.subMeshCount);
+
+        lastInstances = count;
+        lastDraws = subMeshCount * Mathf.CeilToInt(count / (float)maxBatch);
+        lastVerts = (long)count * bake.vertexCount;
 
         for (int sub = 0; sub < subMeshCount; sub++)
         {

@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using Unity.Collections;
 using Unity.Jobs;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.Profiling;
 
 //角色模拟:采样流场,分离,积分,滑墙,写Transform
 public sealed class NewCrowdSim : MonoBehaviour
@@ -92,6 +94,33 @@ public sealed class NewCrowdSim : MonoBehaviour
     private NativeArray<byte> nearWall;
 
     private float simMs;
+
+    //分段耗时
+    private float bucketMs;
+    private float jobMs;
+    private float geomMs;
+    private float viewMs;
+
+    //帧时间/帧率(指数平滑)
+    private float frameMs = 16.6f;
+    private float frameMsWorst = 16.6f;
+
+    //最差帧的统计窗口
+    private float worstWindow;
+
+    //HUD 是否显示分段
+    private bool hudDetail = true;
+
+    //渲染统计,拿不到就跳过
+    private NewNoireVatRender vatRender;
+
+    //HUD 文本缓存,避免每帧新建
+    private readonly System.Text.StringBuilder hudSb = new System.Text.StringBuilder(320);
+
+    //URP 真实绘制调用计数(拿不到就是无效)
+    private ProfilerRecorder drawCallsRecorder;
+    private ProfilerRecorder setPassRecorder;
+
     private readonly Plane groundPlane = new Plane(Vector3.up, Vector3.zero);
 
     //墙体碰撞体,用来做几何推出
@@ -108,6 +137,18 @@ public sealed class NewCrowdSim : MonoBehaviour
     private void Awake()
     {
         field = new NewFlowField(width, height, cellRadius, origin);
+
+        vatRender = FindFirstObjectByType<NewNoireVatRender>();
+
+        try
+        {
+            drawCallsRecorder = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count");
+            setPassRecorder = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count");
+        }
+        catch
+        {
+            //某些版本没有这些计数器,忽略
+        }
 
         int impassable = LayerMask.NameToLayer(impassableLayerName);
         int rough = LayerMask.NameToLayer(roughLayerName);
@@ -186,6 +227,22 @@ public sealed class NewCrowdSim : MonoBehaviour
     private void Update()
     {
         float dt = Mathf.Min(Time.deltaTime, 0.05f);
+
+        //帧时间平滑,顺带记录每秒内最差的一帧
+        float rawMs = Time.unscaledDeltaTime * 1000f;
+        frameMs = Mathf.Lerp(frameMs, rawMs, 1f - Mathf.Exp(-10f * Time.unscaledDeltaTime));
+
+        worstWindow += Time.unscaledDeltaTime;
+        if (rawMs > frameMsWorst) frameMsWorst = rawMs;
+        if (worstWindow >= 1f)
+        {
+            frameMsWorst = rawMs;
+            worstWindow = 0f;
+        }
+
+        if (Keyboard.current != null && Keyboard.current.f1Key.wasPressedThisFrame)
+            hudDetail = !hudDetail;
+
         handleInput();
         updateOrders(dt);
         simulate(dt);
@@ -501,6 +558,8 @@ public sealed class NewCrowdSim : MonoBehaviour
         //邻居查询用上一帧位置快照,避免跨索引读ReadWrite缓冲
         state.positionPrev.CopyFrom(state.position);
 
+        bucketMs = (float)sw.Elapsed.TotalMilliseconds;
+
         SimJob job = new SimJob
         {
             position = state.position,
@@ -546,11 +605,17 @@ public sealed class NewCrowdSim : MonoBehaviour
         JobHandle handle = job.Schedule(state.count, 64);
         handle.Complete();
 
+        jobMs = (float)sw.Elapsed.TotalMilliseconds - bucketMs;
+
         //几何滑墙放主线程,只处理靠墙的单位
         geometryPass();
 
+        geomMs = (float)sw.Elapsed.TotalMilliseconds - bucketMs - jobMs;
+
         //胶囊视图,useVat开着时view都是null
         writeViews();
+
+        viewMs = (float)sw.Elapsed.TotalMilliseconds - bucketMs - jobMs - geomMs;
 
         sw.Stop();
         simMs = (float)sw.Elapsed.TotalMilliseconds;
@@ -760,9 +825,37 @@ public sealed class NewCrowdSim : MonoBehaviour
         for (int i = 0; i < orders.Count; i++)
             if (orders[i].active) activeOrders++;
 
-        GUI.Label(new Rect(10f, 10f, 720f, 60f),
-            $"agents={state.count}/{state.capacity}  selected={selected}  moving={working}  " +
-            $"orders={activeOrders}/{maxOrders}  sim={simMs:F2}ms");
+        System.Text.StringBuilder sb = hudSb;
+        sb.Clear();
+        sb.Append($"FPS {1000f / Mathf.Max(0.01f, frameMs):F0}  frame {frameMs:F1}ms (worst {frameMsWorst:F1})  sim {simMs:F2}ms");
+
+        if (hudDetail)
+        {
+            sb.Append('\n');
+            sb.Append($"sim: bucket {bucketMs:F2} | job {jobMs:F2} | wall {geomMs:F2} | view {viewMs:F2}");
+
+            sb.Append('\n');
+            sb.Append($"agents {state.count}/{state.capacity}  sel {selected}  move {working}  orders {activeOrders}/{maxOrders}");
+
+            if (vatRender != null)
+            {
+                sb.Append('\n');
+                sb.Append($"render: {vatRender.lastInstances} inst, {vatRender.lastDraws} batches, {vatRender.lastVerts / 1e6f:F1}M verts");
+
+                if (drawCallsRecorder.Valid)
+                {
+                    sb.Append($"  |  URP draws {drawCallsRecorder.LastValue}  setpass {setPassRecorder.LastValue}");
+                }
+            }
+
+            sb.Append('\n');
+            sb.Append($"mem: native {Profiler.GetTotalAllocatedMemoryLong() / 1048576f:F0} MB, managed {Profiler.GetMonoUsedSizeLong() / 1048576f:F0} MB  (F1)");
+        }
+
+        GUI.color = new Color(0f, 0f, 0f, 0.75f);
+        GUI.Label(new Rect(12f, 12f, 900f, 140f), sb.ToString());
+        GUI.color = Color.white;
+        GUI.Label(new Rect(10f, 10f, 900f, 140f), sb.ToString());
     }
 
     //把框选矩形画到Game视图上
@@ -805,5 +898,8 @@ public sealed class NewCrowdSim : MonoBehaviour
         if (orderRuntime.IsCreated) orderRuntime.Dispose();
         if (costNative.IsCreated) costNative.Dispose();
         if (nearWall.IsCreated) nearWall.Dispose();
+
+        if (drawCallsRecorder.Valid) drawCallsRecorder.Dispose();
+        if (setPassRecorder.Valid) setPassRecorder.Dispose();
     }
 }
