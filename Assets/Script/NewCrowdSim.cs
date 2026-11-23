@@ -410,7 +410,7 @@ public sealed class NewCrowdSim : MonoBehaviour
         float spacing = Mathf.Max(0.05f, minSpawnSpacing);
         float area = amount * spacing * spacing * 0.866f;
         float needed = Mathf.Sqrt(area / Mathf.PI) * 1.3f;
-        float radius = Mathf.Clamp(Mathf.Max(spawnRadius, needed), spawnRadius, 12f);
+        float radius = Mathf.Clamp(Mathf.Max(spawnRadius, needed), spawnRadius, 40f);
 
         for (int k = 0; k < amount; k++)
         {
